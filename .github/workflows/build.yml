@@ -1,0 +1,171 @@
+name: Build SideStore heartbeat + login fix
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_SHA: d97ec133719d79916675bdaf722b82a8d091d545
+  FORK_SHA: af44a08c908c37a3a8ac19b33075c079c905f063
+  PATCH_FILE: patches/minimuxer/0001-idevice-keep-a-lockdown-heartbeat-session-on-iOS-16-.patch
+  PATCH_BLOB_SHA: aa683b544bffa0bc930a7ca75c6bc8e86faf72db
+  SIDESIGN_PR_HEAD: 963bb456041407535948aed989185cce8c129073
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-26-intel, macos-26]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout SideStore baseline (nightly 0.7.0-20261027 parent)
+        uses: actions/checkout@v4
+        with:
+          repository: SideStore/SideStore
+          ref: ${{ env.UPSTREAM_SHA }}
+          submodules: recursive
+          path: src
+
+      - name: Checkout heartbeat patch source
+        uses: actions/checkout@v4
+        with:
+          repository: iosxqpa/SideStore
+          ref: ${{ env.FORK_SHA }}
+          path: fork
+          sparse-checkout: patches
+
+      - name: Apply lockdown heartbeat patch
+        run: |
+          set -euo pipefail
+          PATCH="$GITHUB_WORKSPACE/fork/$PATCH_FILE"
+          test "$(git hash-object "$PATCH")" = "$PATCH_BLOB_SHA"
+          cd src/Dependencies/minimuxer
+          git apply --check "$PATCH"
+          git apply "$PATCH"
+          grep -n "holdLockdownHeartbeat" DeviceGateway/idevice/IdeviceGateway.swift | head -5
+
+      - name: Apply SideSign PR 15 (-20970 identity headers)
+        run: |
+          set -euo pipefail
+          cd src/Dependencies/SideSign
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch --depth=50 https://github.com/SideStore/SideSign.git pull/15/head
+          test "$(git rev-parse FETCH_HEAD)" = "$SIDESIGN_PR_HEAD"
+          git cherry-pick FETCH_HEAD
+          grep -rn "X-Apple-Client-App-Name" Sources/ | head -5
+          grep -rn "X-Apple-I-Client-Bundle-Id" Sources/ | head -5
+
+      - name: Normalize client-info (503 fix)
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, sys
+          root = pathlib.Path("src")
+          f = root / "SideStore/Core/Anisette/AnisetteConfigManager.swift"
+          s = f.read_text()
+          anchor = "clientInfo: resolvedClientInfo,"
+          fixed = 'clientInfo: resolvedClientInfo.replacingOccurrences(of: "<macOS;", with: "<Mac OS X;"),'
+          if s.count(anchor) != 1:
+              sys.exit("anchor count != 1, stop")
+          f.write_text(s.replace(anchor, fixed))
+          for p in root.rglob("*"):
+              if p.suffix not in {".swift", ".m", ".mm", ".h", ".plist", ".json", ".xcconfig"}:
+                  continue
+              if ".git" in p.parts or p == f:
+                  continue
+              try:
+                  t = p.read_text()
+              except (UnicodeDecodeError, OSError):
+                  continue
+              if "<macOS;" in t:
+                  p.write_text(t.replace("<macOS;", "<Mac OS X;"))
+          print("client-info normalized")
+          PY
+
+      - name: Select Xcode 26.x
+        run: |
+          set -euo pipefail
+          if [ -d /Applications/Xcode_26.3.app ]; then
+            sudo xcode-select -s /Applications/Xcode_26.3.app
+          else
+            APP=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1)
+            sudo xcode-select -s "$APP"
+          fi
+          xcodebuild -version
+
+      - name: Install ldid
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_CLEANUP: '1'
+        run: |
+          set -euo pipefail
+          command -v ldid >/dev/null || brew install ldid
+          command -v ldid
+
+      - name: Cache Swift Packages
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm
+          key: spm-${{ matrix.runner }}-${{ env.UPSTREAM_SHA }}
+
+      - name: Build IPA
+        run: |
+          set -o pipefail
+          cd src
+          NSUnbufferedIO=YES make -B build fakesign ipa \
+            MARKETING_VERSION=0.7.0-heartbeat-loginfix 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
+          ls -lh SideStore.ipa
+
+      - name: Verify IPA (both fixes present)
+        run: |
+          set -euo pipefail
+          cp src/SideStore.ipa SideStore-heartbeat-loginfix.ipa
+          python3 - <<'PY'
+          import plistlib, zipfile, sys
+          z = zipfile.ZipFile("SideStore-heartbeat-loginfix.ipa")
+          names = z.namelist()
+          info = plistlib.loads(z.read("Payload/SideStore.app/Info.plist"))
+          print("bundle:", info.get("CFBundleIdentifier"))
+          print("version:", info.get("CFBundleShortVersionString"))
+          print("minOS:", info.get("MinimumOSVersion"))
+          assert info.get("CFBundleIdentifier") == "com.SideStore.SideStore"
+          assert float(info.get("MinimumOSVersion", "99")) <= 15.0
+          exts = [n for n in names if "PlugIns/" in n and n.endswith(".appex/Info.plist")]
+          print("extensions:", exts)
+          assert exts, "no extension"
+          exe = z.read("Payload/SideStore.app/SideStore")
+          for needle in [b"lockdown heartbeat established", b"heartbeatRunning",
+                         b"X-Apple-Client-App-Name", b"X-Apple-I-Client-Bundle-Id",
+                         b"<Mac OS X;"]:
+              print(needle.decode(), needle in exe)
+              assert needle in exe, needle
+          print("ALL CHECKS PASS")
+          PY
+          shasum -a 256 SideStore-heartbeat-loginfix.ipa | tee SHA256.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SideStore-heartbeat-loginfix-${{ matrix.runner }}
+          path: |
+            SideStore-heartbeat-loginfix.ipa
+            SHA256.txt
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view heartbeat-loginfix >/dev/null 2>&1; then
+            gh release upload heartbeat-loginfix SideStore-heartbeat-loginfix.ipa SHA256.txt --clobber
+          else
+            gh release create heartbeat-loginfix SideStore-heartbeat-loginfix.ipa SHA256.txt \
+              --title "SideStore heartbeat + login fix" \
+              --notes "Baseline nightly 0.7.0-20261027 parent + iosxqpa lockdown heartbeat patch + SideSign PR #15 identity headers (-20970) + client-info Mac OS X normalization (503). Unsigned/fakesigned: install with iloader using your own Apple ID. Do not update SideStore in-app."
+          fi
