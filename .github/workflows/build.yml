@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-26]
+        runner: [macos-26, macos-26-intel, macos-15, macos-15-intel]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -106,8 +106,13 @@ jobs:
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
         run: |
           set -euo pipefail
-          command -v ldid >/dev/null || brew install ldid
+          if ! command -v ldid >/dev/null; then
+            ARCH=$(uname -m)
+            curl -fsSL -o /usr/local/bin/ldid "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_${ARCH}" || sudo curl -fsSL -o /usr/local/bin/ldid "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus8/ldid_macosx_${ARCH}"
+            sudo chmod +x /usr/local/bin/ldid
+          fi
           command -v ldid
+          ldid 2>&1 | head -2 || true
 
       - name: Cache Swift Packages
         uses: actions/cache@v4
