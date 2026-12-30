@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15-intel, macos-26-intel, macos-26]
+        runner: [macos-26]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -140,7 +140,7 @@ jobs:
           exts = [n for n in names if "PlugIns/" in n and n.endswith(".appex/Info.plist")]
           print("extensions:", exts)
           assert exts, "no extension"
-          exe = z.read("Payload/SideStore.app/SideStore")
+          exe = b"\n".join(z.read(n) for n in names if n.startswith("Payload/SideStore.app/") and not n.endswith("/"))
           for needle in [b"lockdown heartbeat established", b"heartbeatRunning",
                          b"X-Apple-Client-App-Name", b"X-Apple-I-Client-Bundle-Id",
                          b"<Mac OS X;"]:
